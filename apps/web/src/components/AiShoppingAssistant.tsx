@@ -1,18 +1,111 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import {
-  X, Minus, Maximize2, Minimize2, Send, Search, Scale, PackageSearch, Tag, Plus, ChevronRight,
+  X, Minus, Maximize2, Minimize2, Send, Search, Scale, PackageSearch, Tag, Plus, ChevronRight, Package, ExternalLink, Star, ShoppingCart, CheckCircle2, AlertTriangle, ShieldCheck,
 } from 'lucide-react';
+import api from '@/api/client';
+import { useCart } from '@/context/CartContext';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 type Role = 'assistant' | 'user';
+
+interface RecommendedProduct {
+  id: string;
+  name: string;
+  description?: string;
+  imageUrl?: string | null;
+  price: number;
+  category?: string;
+  brand?: string | null;
+  stock: number;
+  availability: 'in_stock' | 'low_stock' | 'out_of_stock';
+  rating?: number | null;
+  specifications?: string[];
+  productUrl: string;
+  matchReasons?: string[];
+}
+
+interface ComparisonAttributeRow {
+  attribute: string;
+  values: Array<{
+    productId: string;
+    productName: string;
+    value: string;
+  }>;
+}
+
+interface ProductComparison {
+  products: RecommendedProduct[];
+  attributes: ComparisonAttributeRow[];
+  highlights?: string[];
+}
+
+interface CartLineItem {
+  productId: string;
+  name: string;
+  price: number;
+  quantity: number;
+  stock: number;
+  imageUrl?: string | null;
+  productUrl: string;
+  lineTotal: number;
+}
+
+interface CartSnapshot {
+  items: CartLineItem[];
+  itemCount: number;
+  totalAmount: number;
+}
+
+interface CartActionResult {
+  action: 'get' | 'add' | 'update' | 'remove';
+  success: boolean;
+  message: string;
+  productId?: string;
+  productName?: string;
+  quantity?: number;
+  deduplicated?: boolean;
+  cart?: CartSnapshot;
+}
+
+interface PendingConfirmation {
+  id: string;
+  action: 'cancel_order' | 'return_order';
+  orderId: string;
+  shortOrderId: string;
+  productName?: string;
+  totalAmount?: number;
+  orderStatus: string;
+  paymentStatus?: string;
+  summary: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+interface WorkflowResult {
+  workflow: 'cancel_order' | 'return_order';
+  status: 'awaiting_confirmation' | 'executed' | 'guided_handoff' | 'cancelled_by_user' | 'ineligible';
+  orderId: string;
+  shortOrderId: string;
+  orderStatus?: string;
+  message: string;
+  refundGuidance?: string;
+  supportContact?: string;
+}
 
 interface Message {
   id: string;
   role: Role;
   text: string;
   ts: Date;
+  recommendations?: RecommendedProduct[];
+  comparison?: ProductComparison;
+  cart?: CartSnapshot;
+  cartAction?: CartActionResult;
+  pendingConfirmation?: PendingConfirmation | null;
+  workflowResult?: WorkflowResult;
 }
 
 interface QuickAction {
@@ -24,7 +117,83 @@ interface QuickAction {
   iconBg: string;
 }
 
-// ─── Constants ────────────────────────────────────────────────────────────────
+interface AssistantReplyResult {
+  reply: string;
+  recommendations?: RecommendedProduct[];
+  comparison?: ProductComparison;
+  cart?: CartSnapshot;
+  cartAction?: CartActionResult;
+  pendingConfirmation?: PendingConfirmation | null;
+  workflowResult?: WorkflowResult;
+}
+
+// ─── Backend chat helper ──────────────────────────────────────────────────────
+
+/**
+ * Call the AI Assistant backend.
+ * Returns the assistant reply plus any structured recommendations, comparisons,
+ * cart snapshots, or workflow confirmations, or falls back to a safe error message.
+ */
+async function fetchAiReply(
+  message: string,
+  sessionId: string | undefined,
+  onNewSession: (id: string) => void,
+  actionId?: string,
+): Promise<AssistantReplyResult> {
+  try {
+    const isLoggedIn = Boolean(localStorage.getItem('accessToken'));
+    if (!isLoggedIn) {
+      return {
+        reply: "Please **log in** to chat with the AI Support Assistant and get help with your orders, payments, returns, and personalized shopping recommendations.",
+      };
+    }
+
+    const res = await api.post<{
+      success: boolean;
+      data: {
+        reply: string;
+        sessionId: string;
+        recommendations?: RecommendedProduct[];
+        comparison?: ProductComparison;
+        cart?: CartSnapshot;
+        cartAction?: CartActionResult;
+        pendingConfirmation?: PendingConfirmation | null;
+        workflowResult?: WorkflowResult;
+      };
+    }>('/assistant/chat', { message, sessionId, actionId }, { timeout: 32000 });
+
+    if (res.data?.data?.sessionId) {
+      onNewSession(res.data.data.sessionId);
+    }
+    return {
+      reply: res.data?.data?.reply ?? "Sorry, I didn't get a response. Please try again.",
+      recommendations: res.data?.data?.recommendations,
+      comparison: res.data?.data?.comparison,
+      cart: res.data?.data?.cart,
+      cartAction: res.data?.data?.cartAction,
+      pendingConfirmation: res.data?.data?.pendingConfirmation,
+      workflowResult: res.data?.data?.workflowResult,
+    };
+  } catch (err: any) {
+    const status: number = err?.response?.status ?? 0;
+    if (status === 400 && err?.response?.data?.message) {
+      return { reply: err.response.data.message };
+    }
+    if (status === 401) {
+      return { reply: "Your session has expired. Please **log in again** to continue." };
+    }
+    if (status === 429) {
+      return { reply: "You're sending messages too quickly. Please wait a moment and try again." };
+    }
+    if (status === 504) {
+      return { reply: "The AI assistant is taking longer than usual. Please try again in a few seconds." };
+    }
+    // Service down / network error
+    return {
+      reply: "I'm having trouble connecting right now. Please try again shortly, or visit **My Orders** directly for order updates.",
+    };
+  }
+}
 
 const QUICK_ACTIONS: QuickAction[] = [
   {
@@ -67,22 +236,6 @@ const WELCOME_MESSAGE: Message = {
   text: "Hi! I'm your AI Shopping Assistant 👋\nFind products, compare options, track orders, and get personalized recommendations.",
   ts: new Date(),
 };
-
-// Simulated AI responses (pure frontend — no backend changes)
-function simulateResponse(prompt: string): string {
-  const p = prompt.toLowerCase();
-  if (p.includes('find') || p.includes('recommend') || p.includes('suggest'))
-    return "Sure! Tell me more about what you're looking for — category, budget, or any specific features? I'll find the best options for you! 🛍️";
-  if (p.includes('compare'))
-    return "Great choice to compare before buying! Share the product names or categories you want to compare and I'll break down the features, prices, and value. ⚖️";
-  if (p.includes('track') || p.includes('order') || p.includes('status'))
-    return "To track your order, head to **My Orders** in your account. Need help with a return or cancellation? Just let me know your order details! 📦";
-  if (p.includes('deal') || p.includes('offer') || p.includes('discount'))
-    return "Here are today's hottest picks for you: 🔥\n• Electronics — up to 75% off\n• Fashion — up to 50% off\n• Flash Deals — 50% off everything!\n\nShall I guide you to any of these?";
-  if (p.includes('hello') || p.includes('hi') || p.includes('hey'))
-    return "Hello! Great to have you here 😊 I can help you find products, compare options, track orders, or discover deals. What can I do for you today?";
-  return "I'd love to help with that! 😊 Could you give me a bit more detail so I can point you in the right direction? For example, tell me what product you need or what problem you're trying to solve.";
-}
 
 // ─── Floating Robot Button ────────────────────────────────────────────────────
 
@@ -192,11 +345,15 @@ interface ChatWidgetProps {
 }
 
 function ChatWidget({ onMinimize, onClose, visible }: ChatWidgetProps) {
+  const { refresh: refreshCart } = useCart();
   const [messages, setMessages] = useState<Message[]>([WELCOME_MESSAGE]);
   const [input, setInput] = useState('');
   const [typing, setTyping] = useState(false);
   const [exiting, setExiting] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
+  // sessionId persists the conversation context server-side across messages
+  const [sessionId, setSessionId] = useState<string | undefined>(undefined);
+  const [resolvedConfirmations, setResolvedConfirmations] = useState<Record<string, 'confirmed' | 'declined'>>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -230,22 +387,46 @@ function ChatWidget({ onMinimize, onClose, visible }: ChatWidgetProps) {
     }, 180);
   }, [onMinimize]);
 
-  const sendMessage = useCallback(async (text: string) => {
-    if (!text.trim()) return;
+  const sendMessage = useCallback(async (text: string, customActionId?: string) => {
+    if (!text.trim() || typing) return;
+    const actionId = customActionId || `act-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const userMsg: Message = { id: Date.now().toString(), role: 'user', text: text.trim(), ts: new Date() };
     setMessages(prev => [...prev, userMsg]);
     setInput('');
     setTyping(true);
 
-    // Simulate network latency
-    const delay = 900 + Math.random() * 600;
-    await new Promise(r => setTimeout(r, delay));
-
-    const aiText = simulateResponse(text);
-    const aiMsg: Message = { id: (Date.now() + 1).toString(), role: 'assistant', text: aiText, ts: new Date() };
+    // Call the real AI Assistant backend (Phase 1 support + Phase 2 discovery/compare + Phase 3 LangGraph workflows)
+    const result = await fetchAiReply(text, sessionId, setSessionId, actionId);
+    const aiMsg: Message = {
+      id: (Date.now() + 1).toString(),
+      role: 'assistant',
+      text: result.reply,
+      ts: new Date(),
+      recommendations: result.recommendations,
+      comparison: result.comparison,
+      cart: result.cart,
+      cartAction: result.cartAction,
+      pendingConfirmation: result.pendingConfirmation,
+      workflowResult: result.workflowResult,
+    };
     setMessages(prev => [...prev, aiMsg]);
+
+    if (result.cartAction?.success && result.cartAction.action !== 'get') {
+      refreshCart().catch(() => {});
+    }
+
     setTyping(false);
-  }, []);
+  }, [sessionId, typing, refreshCart]);
+
+  const handleConfirmationDecision = useCallback(async (
+    pending: PendingConfirmation,
+    decision: 'confirmed' | 'declined',
+  ) => {
+    if (typing || resolvedConfirmations[pending.id]) return;
+    setResolvedConfirmations(prev => ({ ...prev, [pending.id]: decision }));
+    const text = decision === 'confirmed' ? 'Yes, confirm' : 'No, keep my order';
+    await sendMessage(text, `${pending.id}:${decision}`);
+  }, [typing, resolvedConfirmations, sendMessage]);
 
   const handleQuickAction = (action: QuickAction) => sendMessage(action.prompt);
 
@@ -369,54 +550,333 @@ function ChatWidget({ onMinimize, onClose, visible }: ChatWidgetProps) {
 
         {/* Messages (shown after first interaction) */}
         {!showWelcomeActions && messages.map((msg) => (
-          <div
-            key={msg.id}
-            className={cn(
-              'flex gap-2 ai-msg-enter',
-              msg.role === 'user' ? 'flex-row-reverse' : 'flex-row',
-            )}
-          >
-            {/* Avatar */}
-            {msg.role === 'assistant' && (
-              <div className="shrink-0 w-7 h-7 rounded-full border border-indigo-100 dark:border-indigo-700 shadow-sm self-end mb-0.5 overflow-hidden bg-white">
-                <img src="/ai-chatbot.jpg" alt="" className="w-full h-full object-cover" draggable={false} />
+          <div key={msg.id} className="space-y-2 ai-msg-enter">
+            <div
+              className={cn(
+                'flex gap-2',
+                msg.role === 'user' ? 'flex-row-reverse' : 'flex-row',
+              )}
+            >
+              {/* Avatar */}
+              {msg.role === 'assistant' && (
+                <div className="shrink-0 w-7 h-7 rounded-full border border-indigo-100 dark:border-indigo-700 shadow-sm self-end mb-0.5 overflow-hidden bg-white">
+                  <img src="/ai-chatbot.jpg" alt="" className="w-full h-full object-cover" draggable={false} />
+                </div>
+              )}
+              {msg.role === 'user' && (
+                <div className="shrink-0 w-7 h-7 rounded-full bg-indigo-100 dark:bg-indigo-500/20 flex items-center justify-center self-end mb-0.5">
+                  <span className="text-xs font-bold text-indigo-600 dark:text-indigo-300">You</span>
+                </div>
+              )}
+
+              {/* Bubble */}
+              <div
+                className={cn(
+                  'max-w-[75%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed shadow-sm',
+                  msg.role === 'user'
+                    ? 'bg-gradient-to-br from-blue-600 to-indigo-600 text-white rounded-br-sm'
+                    : 'bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-100 rounded-bl-sm',
+                )}
+              >
+                {msg.text.split('\n').map((line, i) => {
+                  // Render **bold** markdown from AI responses
+                  const parts = line.split(/(\*\*[^*]+\*\*)/g);
+                  return (
+                    <span key={i}>
+                      {parts.map((part, j) =>
+                        part.startsWith('**') && part.endsWith('**')
+                          ? <strong key={j}>{part.slice(2, -2)}</strong>
+                          : part
+                      )}
+                      {i < msg.text.split('\n').length - 1 && <br />}
+                    </span>
+                  );
+                })}
               </div>
-            )}
-            {msg.role === 'user' && (
-              <div className="shrink-0 w-7 h-7 rounded-full bg-indigo-100 dark:bg-indigo-500/20 flex items-center justify-center self-end mb-0.5">
-                <span className="text-xs font-bold text-indigo-600 dark:text-indigo-300">You</span>
+            </div>
+
+            {/* Product Recommendation Cards (Phase 2) */}
+            {msg.role === 'assistant' && msg.recommendations && msg.recommendations.length > 0 && (
+              <div className="pl-9 space-y-2">
+                <div className={cn('grid gap-2', isMaximized ? 'grid-cols-2' : 'grid-cols-1')}>
+                  {msg.recommendations.map((product, idx) => (
+                    <div
+                      key={product.id}
+                      className="rounded-xl border border-indigo-100 dark:border-gray-700 bg-white dark:bg-gray-800/80 p-2.5 shadow-xs hover:border-indigo-300 dark:hover:border-indigo-500/50 transition-colors"
+                    >
+                      <div className="flex gap-2.5">
+                        <Link
+                          to={product.productUrl}
+                          className="shrink-0 w-14 h-14 rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-700 flex items-center justify-center overflow-hidden"
+                        >
+                          {product.imageUrl ? (
+                            <img
+                              src={product.imageUrl}
+                              alt={product.name}
+                              className="w-full h-full object-contain p-1"
+                              loading="lazy"
+                            />
+                          ) : (
+                            <Package size={20} className="text-gray-300 dark:text-gray-600" />
+                          )}
+                        </Link>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-start justify-between gap-1.5">
+                            <Link
+                              to={product.productUrl}
+                              className="text-xs font-bold text-gray-900 dark:text-white hover:text-indigo-600 dark:hover:text-indigo-400 truncate block"
+                            >
+                              {idx + 1}. {product.name}
+                            </Link>
+                            <Link
+                              to={product.productUrl}
+                              aria-label={`View ${product.name}`}
+                              className="shrink-0 text-indigo-600 dark:text-indigo-400 hover:text-indigo-700"
+                            >
+                              <ExternalLink size={12} />
+                            </Link>
+                          </div>
+                          <div className="flex items-center flex-wrap gap-1.5 mt-1">
+                            <span className="text-xs font-extrabold text-gray-900 dark:text-white">
+                              ₹{product.price.toLocaleString('en-IN')}
+                            </span>
+                            {product.brand && (
+                              <span className="text-[10px] uppercase font-semibold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                                {product.brand}
+                              </span>
+                            )}
+                            <span
+                              className={cn(
+                                'text-[10px] font-semibold px-1.5 py-0.5 rounded',
+                                product.availability === 'in_stock'
+                                  ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : product.availability === 'low_stock'
+                                    ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                    : 'bg-red-50 dark:bg-red-500/15 text-red-700 dark:text-red-300',
+                              )}
+                            >
+                              {product.availability === 'in_stock'
+                                ? 'In Stock'
+                                : product.availability === 'low_stock'
+                                  ? `Only ${product.stock} left`
+                                  : 'Out of Stock'}
+                            </span>
+                            {product.rating !== null && product.rating !== undefined && (
+                              <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-600 text-white">
+                                <Star size={9} className="fill-white" />
+                                {product.rating.toFixed(1)}
+                              </span>
+                            )}
+                          </div>
+                          {product.description && (
+                            <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1 line-clamp-2">
+                              {product.description}
+                            </p>
+                          )}
+                          {product.stock > 0 && (
+                            <button
+                              type="button"
+                              disabled={typing}
+                              onClick={() => sendMessage(`Add ${product.name} to my cart`)}
+                              className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-indigo-600 text-white hover:bg-indigo-500 transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              <ShoppingCart size={10} /> Add to Cart
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {msg.recommendations.length >= 2 && (
+                  <button
+                    type="button"
+                    disabled={typing}
+                    onClick={() => sendMessage('Compare the first two products')}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-500/40 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Scale size={12} /> Compare top 2 options
+                  </button>
+                )}
               </div>
             )}
 
-            {/* Bubble */}
-            <div
-              className={cn(
-                'max-w-[75%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed shadow-sm',
-                msg.role === 'user'
-                  ? 'bg-gradient-to-br from-blue-600 to-indigo-600 text-white rounded-br-sm'
-                  : 'bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-100 rounded-bl-sm',
+            {/* Product Comparison Table (Phase 2) */}
+            {msg.role === 'assistant' && msg.comparison && msg.comparison.products.length >= 2 && (
+              <div className="pl-9">
+                <div className="rounded-xl border border-indigo-100 dark:border-gray-700 bg-white dark:bg-gray-800/90 overflow-x-auto shadow-xs">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead>
+                      <tr className="bg-indigo-50/70 dark:bg-gray-900/70 border-b border-indigo-100 dark:border-gray-700">
+                        <th className="p-2 font-semibold text-gray-600 dark:text-gray-300 w-24">Spec</th>
+                        {msg.comparison.products.map((p) => (
+                          <th key={p.id} className="p-2 font-bold text-gray-900 dark:text-white min-w-[110px]">
+                            <Link to={p.productUrl} className="hover:text-indigo-600 dark:hover:text-indigo-400 underline-offset-2 hover:underline">
+                              {p.name}
+                            </Link>
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100 dark:divide-gray-700/70">
+                      {msg.comparison.attributes.map((row) => (
+                        <tr key={row.attribute}>
+                          <td className="p-2 font-semibold text-gray-500 dark:text-gray-400 align-top">
+                            {row.attribute}
+                          </td>
+                          {row.values.map((cell) => (
+                            <td key={cell.productId} className="p-2 text-gray-800 dark:text-gray-100 align-top">
+                              {cell.value}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Cart Snapshot / Action Result Card (Phase 3) */}
+            {msg.role === 'assistant' && msg.cart && (
+              <div className="pl-9">
+                <div className="rounded-xl border border-indigo-100 dark:border-gray-700 bg-white dark:bg-gray-800/90 p-2.5 shadow-xs space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 font-bold text-gray-900 dark:text-white">
+                      <ShoppingCart size={13} className="text-indigo-600 dark:text-indigo-400" />
+                      {msg.cartAction?.action === 'add' && msg.cartAction.success
+                        ? 'Added to Cart'
+                        : msg.cartAction?.action === 'update' && msg.cartAction.success
+                          ? 'Cart Updated'
+                          : msg.cartAction?.action === 'remove' && msg.cartAction.success
+                            ? 'Item Removed'
+                            : 'Shopping Cart'}
+                    </span>
+                    <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                      {msg.cart.itemCount} {msg.cart.itemCount === 1 ? 'item' : 'items'} · ₹{msg.cart.totalAmount.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  {msg.cart.items.length > 0 && (
+                    <div className="divide-y divide-gray-100 dark:divide-gray-700/70">
+                      {msg.cart.items.slice(0, 5).map((item) => (
+                        <div key={item.productId} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                          <Link
+                            to={item.productUrl}
+                            className="font-medium text-gray-800 dark:text-gray-100 hover:text-indigo-600 dark:hover:text-indigo-400 truncate"
+                          >
+                            {item.name} × {item.quantity}
+                          </Link>
+                          <span className="font-bold text-gray-900 dark:text-white shrink-0">
+                            ₹{item.lineTotal.toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex justify-end">
+                    <Link
+                      to="/cart"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                    >
+                      View full cart <ExternalLink size={11} />
+                    </Link>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Guided Workflow Explicit Confirmation Card (Phase 3) */}
+            {msg.role === 'assistant' && msg.pendingConfirmation && (
+              <div className="pl-9">
+                <div className="rounded-xl border border-amber-200 dark:border-amber-600/40 bg-amber-50/70 dark:bg-amber-950/30 p-3 shadow-xs space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-300">
+                    <AlertTriangle size={14} />
+                    {msg.pendingConfirmation.action === 'cancel_order'
+                      ? 'Confirm Order Cancellation'
+                      : 'Confirm Return Request'}
+                  </div>
+                  <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90 leading-snug">
+                    {msg.pendingConfirmation.summary}
+                  </p>
+                  {resolvedConfirmations[msg.pendingConfirmation.id] ? (
+                    <p className="text-[11px] font-semibold text-gray-600 dark:text-gray-300">
+                      {resolvedConfirmations[msg.pendingConfirmation.id] === 'confirmed'
+                        ? 'Confirmation sent.'
+                        : 'Kept order unchanged.'}
+                    </p>
+                  ) : (
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={typing}
+                        onClick={() => handleConfirmationDecision(msg.pendingConfirmation!, 'confirmed')}
+                        className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {msg.pendingConfirmation.action === 'cancel_order'
+                          ? 'Yes, Cancel Order'
+                          : 'Yes, Confirm Return'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={typing}
+                        onClick={() => handleConfirmationDecision(msg.pendingConfirmation!, 'declined')}
+                        className="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        Keep Order
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Guided Workflow Executed / Handoff Badge (Phase 3) */}
+            {msg.role === 'assistant' &&
+              msg.workflowResult &&
+              msg.workflowResult.status !== 'awaiting_confirmation' && (
+                <div className="pl-9">
+                  <div
+                    className={cn(
+                      'inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg border',
+                      msg.workflowResult.status === 'executed'
+                        ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-700/40 text-emerald-700 dark:text-emerald-300'
+                        : msg.workflowResult.status === 'guided_handoff'
+                          ? 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-700/40 text-indigo-700 dark:text-indigo-300'
+                          : 'bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300',
+                    )}
+                  >
+                    {msg.workflowResult.status === 'executed' ? (
+                      <CheckCircle2 size={12} />
+                    ) : (
+                      <ShieldCheck size={12} />
+                    )}
+                    Order {msg.workflowResult.shortOrderId} ·{' '}
+                    {msg.workflowResult.status === 'executed'
+                      ? `Updated (${msg.workflowResult.orderStatus ?? 'Done'})`
+                      : msg.workflowResult.status === 'guided_handoff'
+                        ? 'Support Handoff Ready'
+                        : msg.workflowResult.status === 'cancelled_by_user'
+                          ? 'No changes made'
+                          : 'Eligibility Checked'}
+                  </div>
+                </div>
               )}
-            >
-              {msg.text.split('\n').map((line, i) => (
-                <span key={i}>
-                  {line}
-                  {i < msg.text.split('\n').length - 1 && <br />}
-                </span>
-              ))}
-            </div>
           </div>
         ))}
 
-        {/* Typing indicator */}
+        {/* Typing / Contextual Loading indicator */}
         {typing && (
           <div className="flex gap-2 ai-msg-enter">
             <div className="shrink-0 w-7 h-7 rounded-full border border-indigo-100 dark:border-indigo-700 shadow-sm self-end mb-0.5 overflow-hidden bg-white">
               <img src="/ai-chatbot.jpg" alt="" className="w-full h-full object-cover" draggable={false} />
             </div>
-            <div className="bg-gray-100 dark:bg-gray-800 rounded-2xl rounded-bl-sm px-4 py-3 shadow-sm">
+            <div className="bg-gray-100 dark:bg-gray-800 rounded-2xl rounded-bl-sm px-3.5 py-2.5 shadow-sm flex items-center gap-2">
               <div className="ai-typing flex items-center h-4">
                 <span /><span /><span />
               </div>
+              <span className="text-[11px] text-gray-500 dark:text-gray-400">
+                Checking catalog & account...
+              </span>
             </div>
           </div>
         )}

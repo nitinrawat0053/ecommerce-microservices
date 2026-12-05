@@ -1,29 +1,53 @@
+
 # Dependencies
 node_modules/
 
 # Environment variables / secrets
 .env
 .env.*
+!.env.example
 !.env.production.example
 
 # Build output
 dist/
 build/
+out/
+.next/
 
 # Test / coverage output
 coverage/
 
-# Turborepo
+# Turborepo / caches
 .turbo/
+.cache/
+.parcel-cache/
+.vite/
 
 # IDE
 .vscode/
+.idea/
 
 # OS files
 .DS_Store
+Thumbs.db
 
-# Local tools
-.freebuff
+# Local tools / references
+.freebuff/
+.refs/
+
+# Local AI settings (keep shared project instructions)
+.claude/settings.local.json
 
 # Runtime logs
 *.log
+*.err.log
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+
+# Local testing / preview files
+preview.html
+test.html
+razorpay-test.html

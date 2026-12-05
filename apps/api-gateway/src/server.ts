@@ -1,6 +1,6 @@
-import app from "./app";
-import { logger } from "@packages/logger";
 import { config } from "@packages/config";
+import { logger } from "@packages/logger";
+import app from "./app";
 
 const PORT = config.API_GATEWAY_PORT;
 

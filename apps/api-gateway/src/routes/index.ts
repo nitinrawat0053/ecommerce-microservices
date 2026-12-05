@@ -37,6 +37,7 @@ const attachUserHeaders = (proxyReq: any, req: any) => {
 
 // Resolve service URLs from env vars (Docker) or fall back to localhost (local dev)
 const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || "http://localhost:3001";
+const AI_ASSISTANT_SERVICE_URL = process.env.AI_ASSISTANT_SERVICE_URL || "http://localhost:3008";
 const USER_SERVICE_URL = process.env.USER_SERVICE_URL || "http://localhost:3002";
 const PRODUCT_SERVICE_URL = process.env.PRODUCT_SERVICE_URL || "http://localhost:3003";
 const ORDER_SERVICE_URL = process.env.ORDER_SERVICE_URL || "http://localhost:3004";
@@ -289,6 +290,21 @@ router.delete(
   authenticate,
   authorize(["ADMIN", "SUPER_ADMIN"]),
   brandProxy
+);
+
+// AI Assistant — authenticated; rate-limited inside the service itself
+router.use(
+  "/assistant",
+  authenticate,
+  createProxyMiddleware({
+    target: `${AI_ASSISTANT_SERVICE_URL}/api/assistant`,
+    changeOrigin: true,
+    proxyTimeout: 32000, // slightly above the service's 30 s timeout
+    on: {
+      proxyReq: attachUserHeaders,
+      error: proxyErrorHandler("AI Assistant service"),
+    },
+  })
 );
 
 export default router;
